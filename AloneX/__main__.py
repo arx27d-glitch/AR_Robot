@@ -31,8 +31,15 @@ def import_plugins(package):
 
     imported_modules = []
 
-    for _, name, is_pkg in pkgutil.iter_modules([package_dir]):
-        full_name = f"{package_name}.{name}"
+    # Plugins live in category folders (admin/, ai/, fun/, ...). They are loaded in order of file name,
+    # whatever folder they are in, because handler priority depends on the import order.
+    found = []
+    for info in pkgutil.walk_packages([package_dir], prefix=f"{package_name}."):
+        if not info.ispkg:
+            found.append(info.name)
+    found.sort(key=lambda n: n.rsplit(".", 1)[-1] + ".py")
+
+    for full_name in found:
         logging.debug(f"Importing module: {full_name}")
         module = importlib.import_module(full_name)
 

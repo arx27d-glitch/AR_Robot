@@ -190,8 +190,8 @@ async def smart_cache_refresh(bot, chat_id: int, user_id: int = None, client=Non
     }
     
     try:
-        if 'AloneX.plugins.admins' in sys.modules:
-            from AloneX.plugins.admins import (
+        if 'AloneX.plugins.admin.admins' in sys.modules:
+            from AloneX.plugins.admin.admins import (
                 get_chat_cached, 
                 get_member_cached, 
                 get_admin_cached,

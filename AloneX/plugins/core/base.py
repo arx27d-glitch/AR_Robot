@@ -18,9 +18,9 @@ from AloneX.helpers.misc import get_help_button
 from AloneX.helpers.utils import autofilter_send_file, decode_to_base64, auto_delete, time_formatter
 from AloneX.helpers.pyro_utils import check_membership, no_channel
 from AloneX.db.rules import get_rules
-from AloneX.plugins.rules import DEFAULT_MESSAGE
-from AloneX.plugins.adminpanel import handle_admin_deeplink
-from AloneX.plugins.settings import handle_settings_deeplink
+from AloneX.plugins.group.rules import DEFAULT_MESSAGE
+from AloneX.plugins.admin.adminpanel import handle_admin_deeplink
+from AloneX.plugins.group.settings import handle_settings_deeplink
 
 logging.basicConfig(level=logging.ERROR)
 logger = logging.getLogger(__name__)

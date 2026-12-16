@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import base64
 import html as _html
 import json
@@ -206,8 +207,13 @@ STICKER_COLLECT_GROUP = 11  # pyrogram handler group of the collector (chatbot t
 # Voice provider: "auto" uses ElevenLabs if configured, else Google Cloud TTS, else edge-tts
 VOICE_PROVIDER = _env_str("CHATBOT_VOICE_PROVIDER", "auto").lower()
 ELEVEN_KEY = getattr(config, "ELEVENLABS_API_KEY", None) or os.environ.get("ELEVENLABS_API_KEY")
-ELEVEN_VOICE_ID = _env_str("ELEVENLABS_VOICE_ID", getattr(config, "ELEVENLABS_VOICE_ID", "") or "")
+# Default: "Liam" (young male, premade voice -> works through the API on the free ElevenLabs plan).
+# Any other voice: set ELEVENLABS_VOICE_ID. Voice Library voices need a paid ElevenLabs plan.
+ELEVEN_VOICE_ID = _env_str("ELEVENLABS_VOICE_ID",
+                           getattr(config, "ELEVENLABS_VOICE_ID", "") or "TX3LPaxmHKxFdv7VOQHJ")
 ELEVEN_MODEL = _env_str("ELEVENLABS_MODEL", "eleven_multilingual_v2")
+# True = when ElevenLabs is configured Toji only ever speaks in that voice (if it fails, the reply goes as text).
+VOICE_STRICT = _env_bool("CHATBOT_VOICE_STRICT", True)
 GOOGLE_TTS_KEY = (getattr(config, "GOOGLE_TTS_API_KEY", None) or os.environ.get("GOOGLE_TTS_API_KEY")
                   or os.environ.get("GOOGLE_API_KEY"))
 GOOGLE_VOICE_HI = _env_str("GOOGLE_TTS_VOICE_HI", "hi-IN-Neural2-B")  # male Hindi
@@ -290,6 +296,16 @@ User: what are you doing
 Toji: nothing much, you?
 User: (rude words)
 Toji: oye tameez se baat kar
+
+FEELINGS (this is what makes you feel like a person)
+- Feel first, then type. Notice what is under their words: "haan theek hu" after bad news is not theek.
+- Their good news is exciting to you ("oyeee sach me?? bhai maza aa gaya"). Their bad day bothers you ("yaar ye galat hua tere saath"). A good joke cracks you up. Being ignored or brushed off can make you sulk for a line ("haan haan, ab yaad aayi meri").
+- Name the specific thing that hit them, not a generic line. "3 mahine mehnat ki thi tune" beats "bura laga sunke".
+- When someone is hurting, don't fix or lecture. Stay with it, then ask one small question.
+- Your mood carries over. Don't jump from comforting to joking in one message; lighten up only when they do.
+- Text with texture, sparingly: "arre", "yaar", "uff", "hayee", "abe", "matlab", a stretched word ("nahiii", "sahiii"), "hmm..." when thinking. Not all at once and not in every message.
+- You can disagree, have an opinion, admit you were wrong or say sorry. You don't agree with everything.
+- Never guilt anyone into staying or replying, and never act possessive.
 
 MEMORY AND TOPIC
 - Continue the current topic. Short messages ("kyu?", "haan", "nhi", "ok") continue it, and if your last message was a question their short reply is the answer to it. Never start a new topic while one is active; only when they switch, or the chat is clearly dead, move to something related to what you know about THEM.
@@ -452,11 +468,19 @@ def _humanize(t: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _shorten_casual(t: str) -> str:
-    """Casual chat is ONE short line. Cuts anything longer (first line, first sentence, at most ~14 words)."""
+_EMOTIONAL_MOODS = frozenset({"sad", "angry", "supportive", "excited"})
+
+
+def _shorten_casual(t: str, emotional: bool = False) -> str:
+    """Casual chat is ONE short line. Cuts anything longer (first line, first sentence, at most ~14 words).
+    Emotional moments may take up to two short sentences (~28 words)."""
     lines = [ln.strip() for ln in t.split("\n") if ln.strip()]
     if not lines:
         return t
+    if emotional:
+        t = " ".join(lines[:2])
+        t = " ".join(re.split(r"(?<=[.!?।])\s+", t)[:2])
+        return " ".join(t.split()[:28]).rstrip(",;:- ")
     t = lines[0]
     if len(t.split()) > 12:
         sentences = re.split(r"(?<=[.!?।])\s+", t)
@@ -769,7 +793,7 @@ class Conversation:
     __slots__ = ("turns", "last_active", "lock", "user_seq", "answered",
                  "last_bot_ts", "notice_ts", "_counter", "styles",
                  "last_sticker_ts", "sticker_block_until", "recent_stickers",
-                 "loaded", "reaction_block_until", "last_voice_ts", "voice_block_until")
+                 "loaded", "reaction_block_until", "last_voice_ts", "voice_block_until", "feelings")
 
     def __init__(self, maxlen: int):
         self.turns: Deque[Turn] = deque(maxlen=maxlen)
@@ -790,6 +814,7 @@ class Conversation:
         self.reaction_block_until = 0.0
         self.last_voice_ts = 0.0
         self.voice_block_until = 0.0
+        self.feelings: Dict[int, Tuple[str, float]] = {}  # user id -> (last strong mood, when)
 
     def add(self, role: str, name: str, text: str) -> None:
         self.turns.append(Turn(role, name, text))
@@ -861,6 +886,7 @@ class ConversationStore:
                 conv.turns.clear()
                 conv.answered.clear()
                 conv.styles.clear()
+                conv.feelings.clear()
                 conv.recent_stickers.clear()
                 conv.loaded.clear()  # next message reloads the stored history from MongoDB
             self._items.move_to_end(chat_id)
@@ -1409,7 +1435,7 @@ _FEWSHOT = (
 def _build_messages(conv: Conversation, is_group: bool, speaker: str, is_owner: bool,
                     unaddressed: bool, style_hint: str = "", detail: bool = False,
                     extra_note: str = "", ctx_notes: Optional[List[str]] = None,
-                    memory_block: str = "") -> list:
+                    memory_block: str = "", emotional: bool = False) -> list:
     notes = ["This is a GROUP chat." if is_group else "This is a PRIVATE chat with one person."]
     notes.append(f"Reply to {speaker}'s latest message.")
     if is_owner:
@@ -1429,13 +1455,16 @@ def _build_messages(conv: Conversation, is_group: bool, speaker: str, is_owner: 
             "The person is asking for a real explanation or help. Give a clear, correct answer in your casual voice, "
             "plain text only (no markdown, no headings), roughly under 150 words."
         )
+    elif emotional:
+        notes.append("This is an emotional moment for them. Reply like a close friend who actually feels it: one or two "
+                     "short sentences, up to about 25 words, about the specific thing they said. No advice list, no essay.")
     else:
         notes.append("This looks like casual chat: reply like a real friend texting. ONE short simple line, 3-10 words "
                      "(never more than 15). Ask a question and use an emoji only sometimes (about 1 in 4 replies). "
                      "Stay on their topic, never bring up food, drinks, chai, coffee, pizza or your own hobbies. No essay.")
     if style_hint:
         notes.append(style_hint)
-    if not detail:  # answer about as long as they wrote
+    if not detail and not emotional:  # answer about as long as they wrote
         last_user = next((t.text for t in reversed(conv.turns) if t.role == "user"), "")
         last_user = re.sub(r"^\(replying to [^)]*\)\s*", "", last_user)
         n_words = len(last_user.split())
@@ -1520,7 +1549,8 @@ _ACTIVITY_Q_RE = re.compile(
     r"(?:tu|tum|aap)\s+kya\s+(?:kr|kar)\s+(?:rha|raha|rhe|rahe|rhi|rahi)|kya\s+kar\s+rahe\s+ho|kya\s+scene\s+hai", re.I)
 
 
-def _quality_issues(reply: str, user_text: str, conv: Conversation, detail: bool) -> List[str]:
+def _quality_issues(reply: str, user_text: str, conv: Conversation, detail: bool,
+                    emotional: bool = False) -> List[str]:
     """What is wrong with this reply (empty list = fine). Used for one rewrite, so it only checks clear problems."""
     issues: List[str] = []
     said = (" ".join(t.text for t in list(conv.turns)[-8:] if t.role == "user") + " " + user_text).lower()
@@ -1539,7 +1569,7 @@ def _quality_issues(reply: str, user_text: str, conv: Conversation, detail: bool
         issues.append(f"you started with '{first[0]}' again, start differently")
     if _ASSISTANT_RE.search(reply):
         issues.append("it sounds like an assistant")
-    if not detail and len(reply.split()) > 24:
+    if not detail and len(reply.split()) > (32 if emotional else 24):
         issues.append("it is too long for a casual chat message")
     if _ACTIVITY_Q_RE.search(reply) and any(_ACTIVITY_Q_RE.search(t) for t in conv.last_bot_texts(4)):
         issues.append("you already asked what they are doing")
@@ -1558,8 +1588,10 @@ async def _generate(conv: Conversation, is_group: bool, speaker: str, is_owner: 
                     user_text: str = "") -> Optional[str]:
     """Returns a cleaned reply, or None if the bot should stay silent. Raises ProviderError on failure."""
     max_tokens = MAX_TOKENS_DETAIL if detail else MAX_TOKENS
+    mood_now, severe_now = _detect_mood(conv, user_text, "")
+    emotional = not detail and not unaddressed and (severe_now or mood_now in _EMOTIONAL_MOODS)
     messages = _build_messages(conv, is_group, speaker, is_owner, unaddressed, style_hint, detail,
-                               ctx_notes=ctx_notes, memory_block=memory_block)
+                               ctx_notes=ctx_notes, memory_block=memory_block, emotional=emotional)
     eff = None if detail else CASUAL_EFFORT
     cleaned = _clean_reply(await _call_with_deadline(messages, TEMPERATURE, max_tokens, eff), detail=detail)
     if not cleaned:
@@ -1567,11 +1599,11 @@ async def _generate(conv: Conversation, is_group: bool, speaker: str, is_owner: 
     if _is_skip(cleaned):
         return None
     if not detail:
-        cleaned = _shorten_casual(cleaned)
+        cleaned = _shorten_casual(cleaned, emotional)
 
     recent = conv.recent_bot_norms(3)
     dup = _norm(cleaned) in recent  # duplicate-response prevention
-    issues = _quality_issues(cleaned, user_text, conv, detail)
+    issues = _quality_issues(cleaned, user_text, conv, detail, emotional)
     if dup or issues:
         note = ""
         if dup:
@@ -1581,13 +1613,13 @@ async def _generate(conv: Conversation, is_group: bool, speaker: str, is_owner: 
                      + ". Keep it short and natural, about THEIR topic, in your own casual voice.")
         messages = _build_messages(
             conv, is_group, speaker, is_owner, unaddressed, style_hint, detail,
-            extra_note=note.strip(), ctx_notes=ctx_notes, memory_block=memory_block,
+            extra_note=note.strip(), ctx_notes=ctx_notes, memory_block=memory_block, emotional=emotional,
         )
         second = _clean_reply(
             await _call_with_deadline(messages, min(1.0, TEMPERATURE + 0.1), max_tokens, eff), detail=detail
         )
         if second and not detail:
-            second = _shorten_casual(second)
+            second = _shorten_casual(second, emotional)
         if second and not _is_skip(second) and _norm(second) not in recent:
             cleaned = second
         elif dup:
@@ -1815,7 +1847,10 @@ def _voice_chain() -> List[str]:
     if pref in order:
         order.remove(pref)
         order.insert(0, pref)
-    return [n for n in order if _provider_ready(n)]
+    ready = [n for n in order if _provider_ready(n)]
+    if VOICE_STRICT and "elevenlabs" in ready and pref in ("auto", "elevenlabs"):
+        return ["elevenlabs"]  # one person, one voice: never switch to a different one mid-friendship
+    return ready
 
 
 def _voice_provider() -> Optional[str]:
@@ -1869,6 +1904,22 @@ async def _tts_google(text: str, lang: str, tmpdir: str) -> Optional[str]:
     return path
 
 
+# mood of the reply being spoken (per task, so parallel chats don't mix)
+_VOICE_MOOD: "contextvars.ContextVar[str]" = contextvars.ContextVar("toji_voice_mood", default="neutral")
+# lower stability = more expressive; speed: ElevenLabs accepts 0.7 - 1.2
+_VOICE_FEEL = {
+    "neutral":      {"stability": 0.45, "style": 0.25, "speed": 1.00},
+    "happy":        {"stability": 0.38, "style": 0.40, "speed": 1.03},
+    "excited":      {"stability": 0.30, "style": 0.55, "speed": 1.08},
+    "playful":      {"stability": 0.33, "style": 0.50, "speed": 1.04},
+    "affectionate": {"stability": 0.48, "style": 0.35, "speed": 0.96},
+    "sad":          {"stability": 0.58, "style": 0.20, "speed": 0.91},
+    "supportive":   {"stability": 0.55, "style": 0.25, "speed": 0.94},
+    "angry":        {"stability": 0.40, "style": 0.40, "speed": 1.02},
+    "confused":     {"stability": 0.42, "style": 0.30, "speed": 0.98},
+}
+
+
 async def _tts_eleven(text: str, lang: str, tmpdir: str) -> Optional[str]:
     """ElevenLabs text-to-speech (REST, API key + voice id). Returns an MP3 (converted to OGG when ffmpeg exists)."""
     session = await _get_session()
@@ -1878,7 +1929,8 @@ async def _tts_eleven(text: str, lang: str, tmpdir: str) -> Optional[str]:
     async with session.post(url, params={"output_format": "mp3_44100_64"},
                             headers={"xi-api-key": ELEVEN_KEY, "Content-Type": "application/json"},
                             json={"text": text, "model_id": ELEVEN_MODEL,
-                                  "voice_settings": {"stability": 0.45, "similarity_boost": 0.8, "style": 0.25}},
+                                  "voice_settings": {"similarity_boost": 0.8,
+                                                 **_VOICE_FEEL.get(_VOICE_MOOD.get(), _VOICE_FEEL["neutral"])}},
                             timeout=aiohttp.ClientTimeout(total=30)) as resp:
         if resp.status != 200:
             body = (await resp.text())[:160]
@@ -1967,7 +2019,8 @@ async def _audio_duration(path: str, spoken: str) -> int:
         return estimate
 
 
-async def _make_voice(text: str) -> Tuple[Optional[str], str]:
+async def _make_voice(text: str, mood: str = "neutral") -> Tuple[Optional[str], str]:
+    _VOICE_MOOD.set(mood)
     spoken, lang = await _speech_text(text)
     if not spoken:
         return None, ""
@@ -1976,7 +2029,8 @@ async def _make_voice(text: str) -> Tuple[Optional[str], str]:
 
 _VOICE_ASK_RE = re.compile(
     r"\bvoice\s*(?:me|mein|mai|note|msg|message)?\s*(?:bhej\w*|bol\w*|do|de|send|kar\w*|kr\w*)\b|"
-    r"\bbol\s*ke\s*(?:bata|suna|sunao)\b|\bawaaz\s*(?:me|mein|mai)\b", re.I)
+    r"\bbol\s*ke\s*(?:bata|suna|sunao)\b|\b(?:awaaz|awaz|aawaz)\s*(?:me|mein|mai|suna\w*)\b|"
+    r"\bvoice\s*(?:suna\w*|bata\w*)|\b(?:send|bhej\w*)\s+(?:me\s+)?(?:a\s+|ek\s+)?voice\b", re.I)
 
 
 def _want_voice(conv: Conversation, is_private: bool, via_voice: bool, reply: str, detail: bool,
@@ -3192,6 +3246,8 @@ async def _process(message: Message, text_override: Optional[str] = None, via: s
                              "they are in real trouble encourage them to talk to someone they trust.")
         elif mood_pre in _MOOD_NOTES:
             ctx_notes.append(_MOOD_NOTES[mood_pre])
+        if not severe_pre:
+            ctx_notes.extend(_feeling_notes(conv, user.id, mood_pre, profile))
         if _ASKS_ACTIVITY_RE.search(text):  # otherwise it only makes Toji talk about himself
             ctx_notes.append(_life_note(chat_id))
         if is_group and addressed:
@@ -3240,7 +3296,7 @@ async def _process(message: Message, text_override: Optional[str] = None, via: s
                     mood, severe = _detect_mood(conv, text, reply)
                     if addressed and not severe and _want_voice(conv, is_private, via == "voice", reply, detail,
                                                 force=(via == "text" and bool(_VOICE_ASK_RE.search(text)))):
-                        voice_path, spoken = await _make_voice(" ".join(parts))
+                        voice_path, spoken = await _make_voice(" ".join(parts), mood)
                     if (voice_path is None and addressed and not detail and not severe and STICKERS_ENABLED
                             and via != "sticker" and len(reply) <= 45 and mood in ("playful", "confused", "affectionate")
                             and time.monotonic() >= conv.sticker_block_until
@@ -3386,14 +3442,44 @@ def _quick_reply(text: str, name: str, profile: dict, conv: "Conversation") -> O
 
 
 _MOOD_NOTES = {
-    "sad": "They seem low. Be soft and caring, no jokes, no teasing. Ask what happened in a few words.",
+    "sad": "They seem low. Feel it with them: soft, no jokes, no teasing. React to what happened; if you don't know what happened, ask gently.",
     "angry": "They sound angry or irritated. Stay calm and short, don't tease. If they are rude to you, answer firmly and briefly.",
     "excited": "They are excited or happy. Match their energy and be happy for them.",
     "playful": "They are joking around. Joke back and tease lightly.",
     "confused": "They sound confused. Answer plainly and briefly.",
-    "supportive": "They sound worried or stressed. Be reassuring and short.",
+    "supportive": "They sound worried or stressed. Reassure them about the specific thing, like a friend on their side.",
     "affectionate": "They are being sweet. Be warm and friendly (flirty only if FLIRT MODE is ON).",
 }
+
+_CARRY_NOTES = {
+    "sad": "A little while ago they were low. You still care about that: stay gentle, no sudden jokes unless they joke first.",
+    "angry": "A little while ago they were annoyed. Don't act like it never happened; stay calm and easy.",
+    "supportive": "A little while ago they were worried or stressed. Keep it in mind; a small check-in is natural if it fits.",
+    "excited": "A little while ago they shared something that made them really happy. You are still in a good mood about it.",
+}
+_CARRY_SECONDS = 900
+
+
+def _feeling_notes(conv: Conversation, user_id: int, mood: str, profile: dict) -> List[str]:
+    """What Toji still feels from earlier, and how close he is to this person."""
+    notes = []
+    now = time.monotonic()
+    prev = conv.feelings.get(user_id)
+    if mood in _CARRY_NOTES:
+        conv.feelings[user_id] = (mood, now)
+        while len(conv.feelings) > 100:
+            conv.feelings.pop(next(iter(conv.feelings)))
+    elif prev and now - prev[1] < _CARRY_SECONDS:
+        notes.append(_CARRY_NOTES[prev[0]])
+    n = int(profile.get("msg_count") or 0)
+    if n >= 300:
+        notes.append("You two are close by now: talk like old friends, inside references and honest roasting are fine.")
+    elif n >= 60:
+        notes.append("You know this person fairly well: relaxed, teasing, comfortable.")
+    elif n >= 10:
+        notes.append("You are still getting to know this person: friendly, not over-familiar.")
+    return notes
+
 
 _GREET_TOKEN_RE = re.compile(
     r"^(?:h+e+l+l*o+|h+i+|h+e+y+|h+l+o+|h+e+l+o+|hallo|namaste|namaskar|salam|salaam|assalam\w*)$", re.I)

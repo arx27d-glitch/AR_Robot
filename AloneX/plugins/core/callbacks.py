@@ -6,7 +6,7 @@ from functools import lru_cache
 from AloneX import SUPPORT_CHAT, UPDATE_CHANNEL, BOT_NAME
 from AloneX.helpers.pyro_utils import gen_link
 from AloneX import font, MODULE, HELP_CMD_IMG, HELP_MODULE_IMG, pbot
-from AloneX.plugins.base import SE
+from AloneX.plugins.core.base import SE
 from AloneX.helpers.misc import help_button, help_keyboard_data, get_help_button
 from pyrogram.enums import ButtonStyle
 from pyrogram import filters as pfilters, types as ptypes
@@ -246,7 +246,7 @@ async def module_help_callback(client, query):
             pass
 
         import random
-        from AloneX.plugins.base import _sp
+        from AloneX.plugins.core.base import _sp
         await _sp(cid=query.message.chat.id, p=config.HELP_CMD_IMG, c=caption, rm=ptypes.InlineKeyboardMarkup(current_page_buttons), eid=random.choice(SE))
         
     elif len(data) == 3:
@@ -338,5 +338,5 @@ async def back_to_start_callback(client, query):
         pass
 
     import random
-    from AloneX.plugins.base import _sp
+    from AloneX.plugins.core.base import _sp
     await _sp(cid=query.message.chat.id, p=config.PM_START_IMG, c=caption, rm=ptypes.InlineKeyboardMarkup(buttons), eid=random.choice(SE))

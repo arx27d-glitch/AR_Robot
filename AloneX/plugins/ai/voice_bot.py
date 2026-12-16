@@ -3,6 +3,7 @@ import re
 import os
 import time
 from gtts import gTTS
+from AloneX.helpers import eleven_voice
 from groq import AsyncGroq
 from pyrogram import filters
 from pyrogram.errors import VoiceMessagesForbidden
@@ -103,9 +104,12 @@ async def generate_voice(prompt: str, force_lang: str = None):
         timestamp = int(time.time() * 1000)
         mp3_path = f"/tmp/tts_{timestamp}.mp3"
         ogg_path = f"/tmp/tts_{timestamp}.ogg"
-        loop = asyncio.get_event_loop()
-        tts = gTTS(text=reply, lang=lang_code, tld=tld, slow=False)
-        await loop.run_in_executor(None, tts.save, mp3_path)
+        if eleven_voice.enabled():
+            await eleven_voice.save(reply, mp3_path)
+        else:
+            loop = asyncio.get_event_loop()
+            tts = gTTS(text=reply, lang=lang_code, tld=tld, slow=False)
+            await loop.run_in_executor(None, tts.save, mp3_path)
         if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) == 0:
             raise RuntimeError("gTTS failed to create audio")
         print(f"[gTTS] ✓ MP3 created: {os.path.getsize(mp3_path)} bytes")

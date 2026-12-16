@@ -292,7 +292,7 @@ def fmt_antitag(chat_id: int, data: dict, title: str) -> str:
 def fmt_joinmute(chat_id: int, data: dict, title: str) -> str:
     text = fmt_header(title) + "🤐 <b>ᴊᴏɪɴ ᴍᴜᴛᴇ sᴇᴛᴛɪɴɢs</b>\n\n"
     if duration := data.get('joinmute'):
-        from .joinmute import format_time
+        from AloneX.plugins.protection.joinmute import format_time
         text += f"⏱️ <b>ᴅᴜʀᴀᴛɪᴏɴ:</b> {format_time(duration)}\n📊 <b>sᴛᴀᴛᴜs:</b> ✅ ᴇɴᴀʙʟᴇᴅ"
     else:
         text += "   ❌ ᴊᴏɪɴ ᴍᴜᴛᴇ ᴅɪsᴀʙʟᴇᴅ"

@@ -4,6 +4,7 @@ import random
 import string
 import asyncio
 from gtts import gTTS
+from AloneX.helpers import eleven_voice
 from AloneX.helpers.pyro_utils import no_channel
 from AloneX.helpers.decorator import disableable
 from AloneX import pbot as app, BOT_USERNAME, prefix_cmds, font
@@ -55,7 +56,10 @@ tts_cache = {}
 async def generate_tts(text: str, lang: str, slow: bool = False) -> str:
     """Generate TTS audio file using gTTS"""
     path = f"/tmp/tts_{uuid.uuid4()}.mp3"
-    
+
+    if eleven_voice.enabled():
+        return await eleven_voice.save(text, path, slow)
+
     # Run gTTS in executor to avoid blocking
     loop = asyncio.get_event_loop()
     await loop.run_in_executor(
